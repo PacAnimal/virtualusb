@@ -57,7 +57,8 @@ impl Mode {
     }
 }
 
-/// Draws the picture. Gets the time since the stream started, and returns None when nothing has changed.
+/// Draws the picture, only while somebody watches. Gets the time since the camera was made, and returns None when nothing
+/// has changed.
 pub trait Scene: Send + 'static {
     fn draw(&mut self, elapsed: Duration) -> Option<Picture>;
 }
@@ -177,11 +178,11 @@ fn film(mode: Mode, mut scene: impl Scene, commands: &mpsc::Receiver<Option<Host
             Err(RecvTimeoutError::Timeout) => next += every,
             Err(RecvTimeoutError::Disconnected) => return,
         }
+        // nobody is watching, or they are falling behind
+        let Some(host) = host.as_ref().filter(|host| host.queued(VIDEO_IN) < 2) else { continue };
         if let Some(picture) = scene.draw(born.elapsed()) {
             payload[HEADER..].copy_from_slice(&picture.yuy2());
         }
-        // nobody is watching, or they are falling behind
-        let Some(host) = host.as_ref().filter(|host| host.queued(VIDEO_IN) < 2) else { continue };
         payload[0] = HEADER as u8;
         payload[1] = END_OF_HEADER | END_OF_FRAME | (!payload[1] & 1);
         host.send(VIDEO_IN, &payload);
