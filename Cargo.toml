@@ -1,0 +1,16 @@
+[package]
+name = "virtualusb"
+description = "Implement USB devices in Rust and plug them into a computer through the VirtualHere client"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/PacAnimal/virtualusb"
+readme = "README.md"
+keywords = ["usb", "virtual", "device", "macos", "virtualhere"]
+
+[dependencies]
+lz4_flex = "0.11"
+
+[[example]]
+name = "usb_stick"
+test = true
