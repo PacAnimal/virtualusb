@@ -174,8 +174,10 @@ A device needs a vendor and product id. `1209:0001` from [pid.codes](https://pid
 - When it connects to a server, VirtualHere's client sends your full name, login and computer name, unencrypted. virtualusb passes them on to other connected clients
   while a device is in use, as the original does, and stores nothing.
 - Everything in `virtualusb::class` has been tested with the drivers of Linux 6.12, over USB/IP and with VirtualHere's client 6.0.3.
-  On a Mac, the serial port, disk, printer and camera were made with that client in an earlier version of this library. The rest is untested there,
-  as is everything on Windows. A new version of the client may change the protocol.
+- On a Mac, the serial port, keyboard, mouse, disk and printer work with the drivers of macOS, and it finds the camera, which made pictures there
+  in an earlier version of this library. **Speakers and microphones do not work on a Mac**: macOS finds them, but gives up before the first sound,
+  as VirtualHere's client does not support USB audio there.
+- Nothing has been tried on Windows. A new version of the client may change the protocol.
 
 virtualusb is an independent implementation, for interoperability, and contains no VirtualHere code.
 It is not affiliated with or endorsed by VirtualHere. If you want to share real USB devices, buy theirs.
