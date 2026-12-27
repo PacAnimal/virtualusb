@@ -62,7 +62,8 @@ impl Mode {
 }
 
 /// Draws the picture, only while somebody watches. Gets the time since the camera was made, and returns None when nothing
-/// has changed. The picture must have the size of the mode.
+/// has changed. The picture must have the size of the mode. A server that stops waits for this to return,
+/// so it must not wait for something that may never come.
 pub trait Scene: Send + 'static {
     fn draw(&mut self, elapsed: Duration) -> Option<Picture>;
 }

@@ -112,6 +112,8 @@ pub struct Microphone {
 }
 
 impl Microphone {
+    /// A server that stops waits for `record` to return, so it must not wait for something that may never come, such as sound
+    /// from a speaker in the same device.
     pub fn new(format: Format, record: impl FnMut(&mut [i16]) + Send + 'static) -> Self {
         let listening = Helper::new(move |commands| listen(format, record, commands));
         Self { format, streaming: 0, endpoint: 0, host: None, listening }
