@@ -116,7 +116,7 @@ The `usbip` command is in a package of that name, or in `linux-tools`. `usbip po
 ## Write your own
 
 ```bash
-cargo add --git https://github.com/PacAnimal/virtualusb
+cargo add virtualusb
 ```
 
 A `Device` has one or more functions. These are ready to use, in `virtualusb::class`:
