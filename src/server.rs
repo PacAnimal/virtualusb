@@ -1,510 +1,338 @@
-use std::collections::{HashMap, VecDeque};
-use std::io::{self, BufReader};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
-use std::thread;
+use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::device::{Descriptors, Device, Host, Setup, Stall};
-use crate::protocol::{Fields, Message, kind, text};
+use crate::descriptors::Device;
+use crate::port::Port;
+use crate::usbip::UsbIp;
+use crate::virtualhere::VirtualHere;
 
-/// The number of devices the server is licensed for. One means no licence, which the client accepts on port 7575 only.
-/// Anything higher would claim a licence this server does not have.
-const UNLICENSED: [u8; 2] = [1, 0];
 const FIRST_ADDRESS: u32 = 11;
-const KEEPALIVE_EVERY: Duration = Duration::from_secs(4);
-/// The client pings every 3 s, so a silent one is gone.
-const CLIENT_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Keeps a client from making the server allocate without bound.
-const MAX_TRANSFER: u32 = 16 << 20;
+/// Computers that may be connected at a time. Some systems allow a process no more than 256 of anything.
+const MAX_CONNECTIONS: usize = 64;
 
-// linux errno values, which is what the client expects
-const ENOENT: i32 = -2;
-const ENODEV: i32 = -19;
-const EINVAL: i32 = -22;
-const EPIPE: i32 = -32;
-const ESHUTDOWN: i32 = -108;
-
-const BIND_OK: i32 = 1;
-const BIND_ERROR: i32 = -1;
-
-const IDLE: u8 = 1;
-const IN_USE: u8 = 3;
-
-/// Offers devices to VirtualHere clients. Whoever can connect can use the devices, so listen on localhost
-/// unless that is what you want.
+/// Offers devices to computers. Whoever can connect can use the devices, so listen on localhost unless that is what
+/// you want.
 pub struct Server {
-    name: String,
-    ports: Vec<Arc<Port>>,
     listener: TcpListener,
+    hub: Arc<Hub>,
 }
 
 impl Server {
-    /// `name` is how the client lists the server. The client only uses devices from port 7575.
+    /// For the VirtualHere client. `name` is how the client lists the server. The client only uses devices from port 7575.
     pub fn bind(name: &str, at: impl ToSocketAddrs) -> io::Result<Self> {
-        Ok(Self { name: name.into(), ports: Vec::new(), listener: TcpListener::bind(at)? })
+        Self::new(at, Box::new(VirtualHere::new(name)))
+    }
+
+    /// For USB/IP, which Linux has built in. Its port is 3240.
+    pub fn bind_usbip(at: impl ToSocketAddrs) -> io::Result<Self> {
+        Self::new(at, Box::new(UsbIp))
+    }
+
+    fn new(at: impl ToSocketAddrs, protocol: Box<dyn Protocol>) -> io::Result<Self> {
+        let listener = TcpListener::bind(at)?;
+        let hub = Hub {
+            protocol,
+            ports: Mutex::default(),
+            next_address: AtomicU32::new(FIRST_ADDRESS),
+            connections: Mutex::default(),
+            threads: Mutex::default(),
+            stopped: AtomicBool::new(false),
+            address: listener.local_addr()?,
+        };
+        Ok(Self { listener, hub: Arc::new(hub) })
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
     }
 
-    pub fn plug(mut self, device: impl Device + 'static) -> Self {
-        let address = FIRST_ADDRESS + self.ports.len() as u32;
-        let descriptors = device.descriptors().clone();
-        self.ports.push(Arc::new(Port { address, descriptors, device: Mutex::new(Box::new(device)), pipes: Mutex::default() }));
-        self
+    /// Adds a device. Fails when its descriptors make no sense or have no room for everything.
+    pub fn plug(self, device: Device) -> io::Result<Self> {
+        self.handle().plug(device)?;
+        Ok(self)
     }
 
-    /// Serves clients until the listener fails.
+    /// For changing things while the server runs.
+    pub fn handle(&self) -> Handle {
+        Handle { hub: self.hub.clone() }
+    }
+
+    /// Serves until [`Handle::stop`] is called. Fails only when the system says that this is no listener: other trouble, such as
+    /// too many open files, is waited out. By the end all devices have been unplugged, and their
+    /// functions told and dropped. One that never returns from a call keeps this from returning too.
     pub fn run(self) -> io::Result<()> {
-        let hub = Arc::new(Hub { name: self.name, ports: self.ports, clients: Mutex::default(), next_client: AtomicU64::new(1) });
-        for stream in self.listener.incoming() {
-            let (hub, stream) = (hub.clone(), stream?);
-            thread::spawn(move || hub.serve(stream));
-        }
-        Ok(())
+        let mut next = 1;
+        let result = thread::scope(|scope| {
+            let result = loop {
+                let accepted = self.listener.accept();
+                if self.hub.stopped.load(Ordering::Acquire) {
+                    break Ok(());
+                }
+                match accepted {
+                    Ok((stream, _)) => {
+                        let (hub, id) = (&self.hub, next);
+                        next += 1;
+                        // without a thread to spare, the connection is dropped
+                        let _ = thread::Builder::new().spawn_scoped(scope, move || {
+                            // whatever goes wrong with one connection stays there
+                            let _ = catch_unwind(AssertUnwindSafe(|| hub.serve(id, stream)));
+                        });
+                    }
+                    // not listening
+                    Err(e) if e.kind() == io::ErrorKind::InvalidInput => break Err(e),
+                    // the caller hung up, or there are too many files open. The latter takes a while to get better
+                    Err(_) => thread::sleep(Duration::from_millis(100)),
+                }
+            };
+            self.hub.stop();
+            result
+        });
+        self.hub.wait();
+        result
     }
 }
 
-struct Hub {
-    name: String,
-    ports: Vec<Arc<Port>>,
-    clients: Mutex<Vec<Arc<Client>>>,
-    next_client: AtomicU64,
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.hub.stop();
+    }
+}
+
+/// Plugs devices into a [`Server`] and out again while it runs, from any thread.
+#[derive(Clone)]
+pub struct Handle {
+    hub: Arc<Hub>,
+}
+
+impl Handle {
+    /// Adds a device. Fails when its descriptors make no sense or have no room for everything, and once the server
+    /// has stopped.
+    pub fn plug(&self, device: Device) -> io::Result<Plug> {
+        let port = self.hub.plug(device)?;
+        Ok(Plug { address: port.address, hub: Arc::downgrade(&self.hub) })
+    }
+
+    /// Unplugs everything and ends [`Server::run`].
+    pub fn stop(&self) {
+        self.hub.stop();
+        // wakes the listener
+        let mut at = self.hub.address;
+        match at {
+            SocketAddr::V4(a) if a.ip().is_unspecified() => at.set_ip(Ipv4Addr::LOCALHOST.into()),
+            SocketAddr::V6(a) if a.ip().is_unspecified() => at.set_ip(Ipv6Addr::LOCALHOST.into()),
+            _ => {}
+        }
+        let _ = TcpStream::connect_timeout(&at, Duration::from_secs(1));
+    }
+}
+
+/// A device that was plugged in. It stays plugged in when this is dropped.
+#[derive(Clone)]
+pub struct Plug {
+    address: u32,
+    hub: Weak<Hub>,
+}
+
+impl Plug {
+    /// What the server calls the device: `11` is `name.11` to VirtualHere and `1-11` to USB/IP. Never used again for another.
+    pub fn address(&self) -> u32 {
+        self.address
+    }
+
+    /// Pulls the device out, whether or not it is in use. Returns false when it was out already. The functions are dropped
+    /// when they return from what they are doing.
+    pub fn unplug(&self) -> bool {
+        self.hub.upgrade().is_some_and(|hub| hub.unplug(self.address))
+    }
+
+    /// Whether a computer is using the device.
+    pub fn is_in_use(&self) -> bool {
+        self.hub.upgrade().and_then(|hub| hub.port(self.address)).is_some_and(|port| port.owner().is_some())
+    }
+}
+
+/// How to talk to a connection.
+pub(crate) trait Protocol: Send + Sync {
+    /// Talks until the connection ends. The hub cleans up after it.
+    fn serve(&self, hub: &Hub, id: u64, stream: &TcpStream);
+
+    /// A device was added, taken into use or let go of.
+    fn changed(&self, port: &Port) {
+        let _ = port;
+    }
+
+    /// A device is gone. `owner` was using it.
+    fn removed(&self, hub: &Hub, port: &Port, owner: Option<u64>);
+}
+
+pub(crate) struct Hub {
+    protocol: Box<dyn Protocol>,
+    ports: Mutex<Vec<Arc<Port>>>,
+    next_address: AtomicU32,
+    connections: Mutex<Vec<(u64, Arc<TcpStream>)>>,
+    /// Of devices, also those that were unplugged and may not be done yet.
+    threads: Mutex<Vec<JoinHandle<()>>>,
+    stopped: AtomicBool,
+    address: SocketAddr,
 }
 
 impl Hub {
-    fn serve(&self, stream: TcpStream) {
-        let id = self.next_client.fetch_add(1, Ordering::Relaxed);
-        let Ok((client, outbox)) = Client::new(id, &stream) else { return };
-        let client = Arc::new(client);
-        lock(&self.clients).push(client.clone());
-        thread::scope(|scope| {
-            let to = &stream;
-            scope.spawn(move || write_all(to, &outbox));
-            let mut from = BufReader::new(&stream);
-            while let Ok(message) = Message::read(&mut from) {
-                self.handle(&client, &message);
-            }
-            lock(&self.clients).retain(|c| c.id != client.id);
-            for port in &self.ports {
-                if port.detach(&client) {
-                    self.announce(port);
-                }
-            }
-            client.close();
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-        });
+    pub fn ports(&self) -> Vec<Arc<Port>> {
+        lock(&self.ports).clone()
     }
 
-    fn handle(&self, client: &Arc<Client>, message: &Message) {
-        match message.kind {
-            kind::HELLO => {
-                *lock(&client.user) = [text(&message.payload, 0, 64), text(&message.payload, 64, 64)];
-                client.send(Message::new(kind::SERVER_INFO, 0, self.info(client)));
-            }
-            kind::LIST => self.ports.iter().for_each(|port| client.send(port.listing())),
-            kind::PING => client.send(Message::new(kind::PONG, 0, Vec::new())),
-            kind::KEEPALIVE_ECHO => {}
-            _ => match self.ports.iter().find(|port| port.address == message.address) {
-                Some(port) => self.handle_device(client, port, message),
-                None => client.send_all(refusal(message, ENODEV)),
-            },
+    pub fn port(&self, address: u32) -> Option<Arc<Port>> {
+        lock(&self.ports).iter().find(|port| port.address == address).cloned()
+    }
+
+    fn plug(self: &Arc<Self>, device: Device) -> io::Result<Arc<Port>> {
+        let (descriptors, slots) = device.build()?;
+        let address = self.next_address.fetch_add(1, Ordering::Relaxed);
+        let mut ports = lock(&self.ports);
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "the server has stopped"));
         }
-    }
-
-    fn handle_device(&self, client: &Arc<Client>, port: &Arc<Port>, message: &Message) {
-        match message.kind {
-            kind::BIND => {
-                let bound = port.attach(client);
-                client.send(port.bind_result(if bound { BIND_OK } else { BIND_ERROR }));
-                if bound {
-                    self.announce(port);
-                }
+        let hub = Arc::downgrade(self);
+        let (port, started) = Port::start(address, descriptors, slots, move || {
+            if let Some(hub) = hub.upgrade() {
+                hub.unplug(address);
             }
-            kind::UNBIND => {
-                if port.detach(client) {
-                    client.send(Message::new(kind::UNBOUND, port.address, 1u32.to_le_bytes().to_vec()));
-                    self.announce(port);
-                }
-            }
-            _ if !port.is_bound_to(client) => client.send_all(refusal(message, ENODEV)),
-            kind::CONTROL => client.send_all(port.control(message)),
-            kind::TRANSFER | kind::STREAM_TRANSFER => port.transfer(message),
-            kind::RESET | kind::RESET_AND_CONFIGURE => {
-                port.reset();
-                client.send_all(status(message, 0));
-            }
-            kind::ABORT | kind::ABORT_AND_RESET => {
-                port.abort(message.u32(0).unwrap_or(0) as u8);
-                client.send_all(status(message, 0));
-            }
-            _ => client.send_all(match message.kind {
-                kind::PORT_STATUS => Some(message.reply(kind::PORT_STATUS_DONE, port.status())),
-                _ => status(message, 0),
-            }),
-        }
+        })?;
+        let mut threads = lock(&self.threads);
+        threads.retain(|thread| !thread.is_finished());
+        threads.extend(started);
+        drop(threads);
+        ports.push(port.clone());
+        drop(ports);
+        self.protocol.changed(&port);
+        Ok(port)
     }
 
-    fn announce(&self, port: &Port) {
-        let listing = port.listing();
-        lock(&self.clients).iter().for_each(|client| client.send(listing.clone()));
-    }
-
-    fn info(&self, client: &Client) -> Vec<u8> {
-        Fields::new(0x2d4)
-            .put(0, &[8])
-            .text(1, 128, &self.name)
-            .text(129, 37, &self.name)
-            .put(166, &UNLICENSED)
-            .put(168, &client.token())
-            // the server version whose protocol this speaks
-            .put(184, &[4, 8, 9])
-            .text(188, 256, &self.name)
-            .text(444, 256, "lo")
-            .done()
-    }
-}
-
-/// Answers a request that only reports success or an error.
-fn status(message: &Message, status: i32) -> Option<Message> {
-    let kind = match message.kind {
-        kind::RESET | kind::RESET_AND_CONFIGURE => kind::RESET_DONE,
-        kind::CLEAR_HALT => kind::CLEAR_HALT_DONE,
-        kind::RESET_ENDPOINT => kind::RESET_ENDPOINT_DONE,
-        kind::ABORT => kind::ABORT_DONE,
-        kind::ABORT_AND_RESET => kind::ABORT_AND_RESET_DONE,
-        _ => return None,
-    };
-    Some(message.reply(kind, status.to_le_bytes().to_vec()))
-}
-
-fn refusal(message: &Message, error: i32) -> Option<Message> {
-    match message.kind {
-        kind::CONTROL => {
-            let setup = message.payload.get(8..16)?;
-            Some(message.reply(kind::CONTROL_DONE, [setup, &error.to_le_bytes(), &[0; 4]].concat()))
-        }
-        kind::TRANSFER | kind::STREAM_TRANSFER => Some(message.reply(kind::TRANSFER_DONE, error.to_le_bytes().to_vec())),
-        kind::PORT_STATUS => Some(message.reply(kind::PORT_STATUS_DONE, [&error.to_le_bytes()[..], &[0; 2]].concat())),
-        _ => status(message, error),
-    }
-}
-
-struct Client {
-    id: u64,
-    /// Name and computer, as the client gave them.
-    user: Mutex<[String; 2]>,
-    outbox: mpsc::Sender<Message>,
-    open: AtomicBool,
-}
-
-impl Client {
-    fn new(id: u64, stream: &TcpStream) -> io::Result<(Self, mpsc::Receiver<Message>)> {
-        stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(CLIENT_TIMEOUT))?;
-        stream.set_write_timeout(Some(CLIENT_TIMEOUT))?;
-        let (outbox, receiver) = mpsc::channel();
-        Ok((Self { id, user: Mutex::default(), outbox, open: AtomicBool::new(true) }, receiver))
-    }
-
-    /// Identifies the connection, so the client can tell its own devices from those others are using.
-    fn token(&self) -> [u8; 16] {
-        (u128::from(self.id) << 64 | 0x7669_7274_7561_6c75).to_le_bytes()
-    }
-
-    fn send(&self, message: Message) {
-        if self.open.load(Ordering::Acquire) {
-            let _ = self.outbox.send(message);
-        }
-    }
-
-    fn send_all(&self, messages: impl IntoIterator<Item = Message>) {
-        messages.into_iter().for_each(|message| self.send(message));
-    }
-
-    /// Wakes the writer, which stops at the first message it finds after this.
-    fn close(&self) {
-        self.open.store(false, Ordering::Release);
-        let _ = self.outbox.send(Message::new(kind::KEEPALIVE, 0, Vec::new()));
-    }
-}
-
-fn write_all(stream: &TcpStream, outbox: &mpsc::Receiver<Message>) {
-    let mut to = stream;
-    let mut count = 0u32;
-    loop {
-        let message = match outbox.recv_timeout(KEEPALIVE_EVERY) {
-            // the empty keepalive from Client::close
-            Ok(message) if message.kind == kind::KEEPALIVE => return,
-            Ok(message) => message,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                count = count.wrapping_add(1);
-                Message::new(kind::KEEPALIVE, 0, count.to_le_bytes().to_vec())
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+    fn unplug(&self, address: u32) -> bool {
+        let port = {
+            let mut ports = lock(&self.ports);
+            let Some(at) = ports.iter().position(|port| port.address == address) else { return false };
+            ports.remove(at)
         };
-        if message.write(&mut to).is_err() {
-            // unblocks the reader, which cleans up
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-            return;
-        }
-    }
-}
-
-/// One device and its connection to a computer.
-///
-/// `device` may be held while taking `pipes`, never the other way around: a device sends data from its own callbacks.
-pub(crate) struct Port {
-    address: u32,
-    descriptors: Descriptors,
-    device: Mutex<Box<dyn Device>>,
-    pipes: Mutex<Pipes>,
-}
-
-#[derive(Default)]
-struct Pipes {
-    client: Option<Arc<Client>>,
-    /// Goes up at every attach, detach and reset, which cuts off hosts handed out earlier.
-    session: u64,
-    configuration: u8,
-    /// Reads the computer has posted, per endpoint.
-    reads: HashMap<u8, VecDeque<Read>>,
-    /// Transfers from the device that nobody has read yet, per endpoint.
-    ready: HashMap<u8, VecDeque<Result<Transfer, Stall>>>,
-}
-
-struct Transfer {
-    data: Vec<u8>,
-    /// How much of it has been read.
-    done: usize,
-}
-
-struct Read {
-    request: Message,
-    length: usize,
-}
-
-impl Read {
-    /// Replies are always as long as the read, padded with zeros.
-    fn finish(self, client: &Client, result: Result<&[u8], i32>) {
-        let status = result.map_or_else(|error| error, |data| data.len() as i32);
-        let reply = Fields::new(4 + self.length).put(0, &status.to_le_bytes()).put(4, result.unwrap_or_default()).done();
-        client.send(self.request.reply(kind::TRANSFER_DONE, reply));
-    }
-}
-
-impl Pipes {
-    /// Matches waiting data with waiting reads. A read ends when it is full or the transfer is over.
-    fn pump(&mut self, endpoint: u8) {
-        let (Some(client), Some(reads), Some(ready)) = (&self.client, self.reads.get_mut(&endpoint), self.ready.get_mut(&endpoint)) else {
-            return;
-        };
-        while !reads.is_empty() && !ready.is_empty() {
-            let read = reads.pop_front().unwrap();
-            let Ok(transfer) = &mut ready[0] else {
-                ready.pop_front();
-                read.finish(client, Err(EPIPE));
-                continue;
-            };
-            let start = transfer.done;
-            transfer.done = transfer.data.len().min(start + read.length);
-            read.finish(client, Ok(&transfer.data[start..transfer.done]));
-            if transfer.done == transfer.data.len() {
-                ready.pop_front();
-            }
-        }
-    }
-
-    fn fail_reads(&mut self, endpoint: Option<u8>, error: i32) {
-        let Some(client) = &self.client else { return };
-        for (_, reads) in self.reads.iter_mut().filter(|(at, _)| endpoint.is_none_or(|e| e == **at)) {
-            reads.drain(..).for_each(|read| read.finish(client, Err(error)));
-        }
-    }
-
-    fn restart(&mut self) -> u64 {
-        self.session += 1;
-        self.configuration = 0;
-        self.ready.clear();
-        self.session
-    }
-}
-
-impl Port {
-    pub(crate) fn queue(&self, session: u64, endpoint: u8, data: Result<Vec<u8>, Stall>) -> bool {
-        let mut pipes = lock(&self.pipes);
-        if pipes.session != session || pipes.client.is_none() {
-            return false;
-        }
-        pipes.ready.entry(endpoint).or_default().push_back(data.map(|data| Transfer { data, done: 0 }));
-        pipes.pump(endpoint);
+        let owner = port.unplug();
+        self.protocol.removed(self, &port, owner);
         true
     }
 
-    pub(crate) fn queued(&self, session: u64, endpoint: u8) -> usize {
-        let pipes = lock(&self.pipes);
-        if pipes.session == session { pipes.ready.get(&endpoint).map_or(0, VecDeque::len) } else { 0 }
-    }
-
-    pub(crate) fn clear(&self, session: u64, endpoint: u8) {
-        let mut pipes = lock(&self.pipes);
-        if pipes.session == session {
-            pipes.ready.remove(&endpoint);
+    fn stop(&self) {
+        // in the order that plug and serve look at them, so that nothing slips through
+        let ports = {
+            let mut ports = lock(&self.ports);
+            self.stopped.store(true, Ordering::Release);
+            std::mem::take(&mut *ports)
+        };
+        for port in ports {
+            port.unplug();
+        }
+        for (_, stream) in lock(&self.connections).drain(..) {
+            let _ = stream.shutdown(Shutdown::Both);
         }
     }
 
-    fn is_bound_to(&self, client: &Client) -> bool {
-        lock(&self.pipes).client.as_ref().is_some_and(|c| c.id == client.id)
+    /// Waits for the devices to be done, after [`Hub::stop`].
+    fn wait(&self) {
+        let threads = std::mem::take(&mut *lock(&self.threads));
+        for thread in threads {
+            let _ = thread.join();
+        }
     }
 
-    fn attach(self: &Arc<Self>, client: &Arc<Client>) -> bool {
-        let mut device = lock(&self.device);
-        let session = {
-            let mut pipes = lock(&self.pipes);
-            if pipes.client.is_some() {
-                return false;
-            }
-            pipes.client = Some(client.clone());
-            pipes.restart()
-        };
-        device.attached(Host { port: self.clone(), session });
-        true
-    }
-
-    fn detach(&self, client: &Client) -> bool {
-        let mut device = lock(&self.device);
+    fn serve(&self, id: u64, stream: TcpStream) {
+        let stream = Arc::new(stream);
         {
-            let mut pipes = lock(&self.pipes);
-            if pipes.client.as_ref().is_none_or(|c| c.id != client.id) {
-                return false;
+            let mut connections = lock(&self.connections);
+            if self.stopped.load(Ordering::Acquire) || connections.len() >= MAX_CONNECTIONS {
+                return;
             }
-            pipes.fail_reads(None, ESHUTDOWN);
-            pipes.client = None;
-            pipes.restart();
+            connections.push((id, stream.clone()));
         }
-        device.detached();
-        true
+        let _connected = Connected { hub: self, id, stream: &stream };
+        self.protocol.serve(self, id, &stream);
     }
 
-    fn reset(self: &Arc<Self>) {
-        let mut device = lock(&self.device);
-        let session = {
-            let mut pipes = lock(&self.pipes);
-            pipes.fail_reads(None, ESHUTDOWN);
-            pipes.restart()
-        };
-        device.attached(Host { port: self.clone(), session });
-    }
-
-    fn abort(&self, endpoint: u8) {
-        lock(&self.pipes).fail_reads(Some(endpoint), ENOENT);
-    }
-
-    fn control(&self, message: &Message) -> Option<Message> {
-        let bytes: &[u8; 8] = message.payload.get(8..16)?.try_into().ok()?;
-        let setup = Setup::parse(bytes);
-        let length = setup.length as usize;
-        let sent = message.payload[16..].get(..length).unwrap_or(&message.payload[16..]);
-        let result = self.standard(setup).unwrap_or_else(|| lock(&self.device).control(setup, sent));
-        let (status, mut data) = result.map_or((EPIPE, Vec::new()), |data| (0, data));
-        data.truncate(length);
-        let actual = match setup.is_in() {
-            true => data.len(),
-            false if status == 0 => sent.len(),
-            false => 0,
-        };
-        data.resize(if setup.is_in() { length } else { 0 }, 0);
-        let head = [&bytes[..], &status.to_le_bytes(), &(actual as u32).to_le_bytes()].concat();
-        Some(message.reply(kind::CONTROL_DONE, [head, data].concat()))
-    }
-
-    /// The requests every device must answer. None leaves it to the device.
-    fn standard(&self, setup: Setup) -> Option<Result<Vec<u8>, Stall>> {
-        const OK: Option<Result<Vec<u8>, Stall>> = Some(Ok(Vec::new()));
-        match (setup.request_type, setup.request) {
-            (0x80 | 0x81, 6) => Some(self.descriptors.find(setup.value, setup.index).ok_or(Stall)),
-            (0x80..=0x82, 0) => Some(Ok(vec![0; 2])),
-            (0x80, 8) => Some(Ok(vec![lock(&self.pipes).configuration])),
-            (0x00, 9) => {
-                lock(&self.pipes).configuration = setup.value as u8;
-                OK
-            }
-            (0x81, 10) => Some(Ok(vec![0])),
-            // clear feature, set feature
-            (0x00..=0x02, 1 | 3) => OK,
-            (0x01, 11) if setup.value == 0 => OK,
-            _ => None,
+    pub fn disconnect(&self, id: u64) {
+        if let Some((_, stream)) = lock(&self.connections).iter().find(|(other, _)| *other == id) {
+            let _ = stream.shutdown(Shutdown::Both);
         }
-    }
-
-    fn transfer(&self, message: &Message) {
-        let (Some(endpoint), Some(length)) = (message.u32(0), message.u32(9)) else { return };
-        let endpoint = endpoint as u8;
-        if endpoint & 0x80 != 0 && length > MAX_TRANSFER {
-            if let Some(client) = &lock(&self.pipes).client {
-                client.send_all(refusal(message, EINVAL));
-            }
-            return;
-        }
-        if endpoint & 0x80 != 0 {
-            let mut pipes = lock(&self.pipes);
-            let read = Read { request: message.reply(message.kind, Vec::new()), length: length as usize };
-            pipes.reads.entry(endpoint).or_default().push_back(read);
-            pipes.pump(endpoint);
-            return;
-        }
-        let data = &message.payload[13..];
-        let data = data.get(..length as usize).unwrap_or(data);
-        lock(&self.device).received(endpoint, data);
-        if let Some(client) = &lock(&self.pipes).client {
-            client.send(message.reply(kind::TRANSFER_DONE, (data.len() as u32).to_le_bytes().to_vec()));
-        }
-    }
-
-    /// A hub's view of the port: connected, enabled, powered, and the speed.
-    fn status(&self) -> Vec<u8> {
-        let speed: u16 = [0x200, 0, 0x400][self.descriptors.speed as usize];
-        [&0i32.to_le_bytes()[..], &(0x103 | speed).to_le_bytes()].concat()
-    }
-
-    fn bind_result(&self, result: i32) -> Message {
-        let d = &self.descriptors;
-        let payload = Fields::new(0x10156)
-            .put(0, &result.to_le_bytes())
-            .put(4, &[d.speed as u8])
-            .put(5, &[&d.device[..], &d.configuration].concat())
-            .text(0x10016, 122, d.string(2))
-            .text(0x10096, 128, d.string(3))
-            .done();
-        Message::new(kind::BOUND, self.address, payload)
-    }
-
-    /// The device as the client lists it.
-    fn listing(&self) -> Message {
-        let d = &self.descriptors;
-        let mut fields = Fields::new(0x23b)
-            .put(0, &d.device[8..12])
-            .text(4, 64, d.string(1))
-            .text(68, 64, d.string(2))
-            .put(132, &self.address.to_le_bytes())
-            .put(136, &[IDLE])
-            .put(221, &[d.device[17], d.configuration[4]])
-            .put(223, &d.interface_class())
-            .text(306, 128, d.string(3))
-            .put(499, &[1, 1]);
-        if let Some(client) = &lock(&self.pipes).client {
-            let [user, computer] = lock(&client.user).clone();
-            fields = fields.put(136, &[IN_USE]).put(137, &client.token()).text(226, 64, &user).text(434, 64, &computer);
-        }
-        Message::new(kind::DEVICE, 0, fields.done())
     }
 }
 
-/// A device that panicked must not take the other devices and clients with it.
-fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+/// Cleans up after a connection, however it ends.
+struct Connected<'a> {
+    hub: &'a Hub,
+    id: u64,
+    stream: &'a TcpStream,
+}
+
+impl Drop for Connected<'_> {
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+        lock(&self.hub.connections).retain(|(other, _)| *other != self.id);
+        for port in self.hub.ports() {
+            if port.detach(self.id) {
+                self.hub.protocol.changed(&port);
+            }
+        }
+    }
+}
+
+/// Nothing that runs with a lock held is left half done by a panic.
+pub(crate) fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    use super::*;
+    use crate::{Function, Layout};
+
+    /// Attaches the only device, and breaks.
+    struct Broken;
+
+    impl Protocol for Broken {
+        fn serve(&self, hub: &Hub, id: u64, _stream: &TcpStream) {
+            assert!(hub.ports()[0].attach(id), "in use");
+            panic!("a broken connection, as part of the test");
+        }
+
+        fn removed(&self, _hub: &Hub, _port: &Port, _owner: Option<u64>) {}
+    }
+
+    struct Nothing;
+
+    impl Function for Nothing {
+        fn describe(&mut self, usb: &mut Layout) {
+            usb.interface(0xff, 0, 0);
+        }
+    }
+
+    #[test]
+    fn a_connection_that_breaks_lets_go_of_its_device() {
+        let server = Server::new("127.0.0.1:0", Box::new(Broken)).unwrap();
+        let (at, handle) = (server.local_addr().unwrap(), server.handle());
+        let plug = handle.plug(Device::new(0, 0, [""; 3]).function(Nothing)).unwrap();
+        let running = thread::spawn(|| server.run());
+        for _ in 0..2 {
+            let mut stream = TcpStream::connect(at).unwrap();
+            assert!(!matches!(stream.read(&mut [0]), Ok(1..)));
+            while plug.is_in_use() {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        handle.stop();
+        running.join().unwrap().unwrap();
+    }
 }

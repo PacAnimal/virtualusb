@@ -1,6 +1,6 @@
 //! The wire format, described in PROTOCOL.md.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 
 const HEADER: usize = 33;
 /// The largest message the original server accepts.
@@ -33,11 +33,17 @@ pub mod kind {
     pub const ABORT_DONE: u8 = 0x1f;
     pub const ABORT_AND_RESET_DONE: u8 = 0x20;
     pub const UNBIND: u8 = 0x23;
+    /// ISOCHRONOUS as an older server knows it, whose answers are never packed.
+    pub const OLD_ISOCHRONOUS: u8 = 0x24;
+    pub const ISOCHRONOUS_DONE: u8 = 0x25;
     pub const BOUND: u8 = 0x27;
     pub const ABORT_AND_RESET: u8 = 0x32;
     pub const RESET_AND_CONFIGURE: u8 = 0x33;
     /// TRANSFER with a USB 3 stream number.
     pub const STREAM_TRANSFER: u8 = 0x4a;
+    /// ISOCHRONOUS_DONE with only the data there is.
+    pub const ISOCHRONOUS_PACKED: u8 = 0x4c;
+    pub const ISOCHRONOUS: u8 = 0x4d;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,6 +80,9 @@ impl Message {
         if packed != 0 {
             body = lz4_flex::block::decompress(&body, real).map_err(|_| invalid("bad compression"))?;
         }
+        if body.len() < HEADER {
+            return Err(invalid("a message shorter than its header"));
+        }
         let length = body.get(29..HEADER).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
         if length != body.len().checked_sub(HEADER) {
             return Err(invalid("payload size does not match the message"));
@@ -86,7 +95,7 @@ impl Message {
         })
     }
 
-    pub fn write(&self, to: &mut impl Write) -> io::Result<()> {
+    pub fn bytes(&self) -> Vec<u8> {
         let size = HEADER + self.payload.len();
         let mut out = Vec::with_capacity(8 + size);
         out.extend(0u32.to_le_bytes());
@@ -97,7 +106,7 @@ impl Message {
         out.extend(self.address.to_le_bytes());
         out.extend((self.payload.len() as u32).to_le_bytes());
         out.extend(&self.payload);
-        to.write_all(&out)
+        out
     }
 }
 

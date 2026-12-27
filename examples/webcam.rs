@@ -1,13 +1,13 @@
 //! A web camera that films a test card. Pick "Test card camera" in any program that uses one.
 
-mod camera;
+mod common;
 
 use std::time::Duration;
 
-use camera::{Camera, Mode, Picture, Scene};
-use virtualusb::Server;
+use virtualusb::class::camera::{Camera, Mode, Picture, Scene};
+use virtualusb::{Device, Speed};
 
-const MODE: Mode = Mode { width: 1280, height: 720, fps: 30 };
+const MODE: Mode = Mode::new(1280, 720, 30);
 
 const BARS: [[u8; 3]; 7] = [[191, 191, 191], [191, 191, 0], [0, 191, 191], [0, 191, 0], [191, 0, 191], [191, 0, 0], [0, 0, 191]];
 
@@ -28,6 +28,6 @@ impl Scene for TestCard {
 }
 
 fn main() -> std::io::Result<()> {
-    let camera = Camera::new(["virtualusb", "Test card camera", "CARD1"], MODE, TestCard);
-    Server::bind("virtualusb", "127.0.0.1:7575")?.plug(camera).run()
+    let device = Device::new(0x1209, 0x0001, ["virtualusb", "Test card camera", "CARD1"]).speed(Speed::High);
+    common::serve(device.function(Camera::new(MODE, TestCard)))
 }
